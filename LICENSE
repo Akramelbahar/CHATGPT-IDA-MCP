@@ -1,0 +1,203 @@
+"""server.py — MCP server for ChatGPT (FastMCP 3.x compatible)
+
+Part of: ida-mcp-chatgpt
+Author:  Akram Elbahar
+License: MIT
+
+Run:
+  pip install fastmcp httpx
+  python server.py
+Then expose port 8000 with:
+  cloudflared tunnel --url http://localhost:8000
+And add the tunnel URL + /mcp to ChatGPT as a custom connector.
+"""
+import os, httpx, uvicorn
+from fastmcp import FastMCP
+
+IDA_URL = os.environ.get("IDA_BRIDGE_URL", "http://127.0.0.1:8765")
+
+mcp = FastMCP("ida-pro-mcp")
+
+
+def _call(method: str, **params):
+    r = httpx.post(IDA_URL,
+                   json={"id": 1, "method": method, "params": params},
+                   timeout=180.0)
+    data = r.json()
+    if "error" in data:
+        raise RuntimeError(data["error"])
+    return data["result"]
+
+
+# ---- ChatGPT discovery pair ----
+# ChatGPT Developer Mode expects `search` and `fetch` as canonical entry points.
+
+@mcp.tool()
+def search(query: str) -> list[dict]:
+    """Search the loaded binary across function names and strings.
+    Returns [{id, title, snippet}] where id is a hex address you can pass to fetch."""
+    out = []
+    for f in _call("list_functions", limit=2000, name_filter=query):
+        out.append({"id": f["ea"], "title": f["name"],
+                    "snippet": f"function @ {f['ea']} (size {f['size']})"})
+    for s in _call("search_strings", substring=query, limit=50):
+        out.append({"id": s["ea"], "title": s["value"][:80],
+                    "snippet": f"string @ {s['ea']}"})
+    return out[:50]
+
+@mcp.tool()
+def fetch(id: str) -> dict:
+    """Full context for an address: pseudocode + disassembly + xrefs + callers/callees + strings."""
+    return _call("summarize_function", ea=id)
+
+
+# ---- Metadata / listing ----
+
+@mcp.tool()
+def get_metadata() -> dict:
+    """Binary path, MD5, architecture, bitness, image base, entry point."""
+    return _call("get_metadata")
+
+@mcp.tool()
+def list_functions(limit: int = 200, offset: int = 0, name_filter: str = "") -> list[dict]:
+    """List functions in the IDB. Optionally filter by substring of name."""
+    return _call("list_functions", limit=limit, offset=offset, name_filter=name_filter)
+
+@mcp.tool()
+def list_segments() -> list[dict]:
+    """List binary segments (.text, .rodata, etc)."""
+    return _call("list_segments")
+
+@mcp.tool()
+def list_imports() -> list[dict]:
+    """List imported symbols with their module."""
+    return _call("list_imports")
+
+@mcp.tool()
+def list_exports() -> list[dict]:
+    """List exported symbols / entry points."""
+    return _call("list_exports")
+
+@mcp.tool()
+def list_strings(min_len: int = 4, limit: int = 500) -> list[dict]:
+    """All strings in the binary above min_len."""
+    return _call("list_strings", min_len=min_len, limit=limit)
+
+
+# ---- Resolution ----
+
+@mcp.tool()
+def get_function_by_name(name: str) -> dict:
+    """Resolve a symbol name to its address and size."""
+    return _call("get_function_by_name", name=name)
+
+@mcp.tool()
+def get_function_containing(ea: str) -> dict:
+    """Given any address inside a function, return that function's bounds."""
+    return _call("get_function_containing", ea=ea)
+
+
+# ---- Decompile / disassemble ----
+
+@mcp.tool()
+def decompile(ea: str) -> str:
+    """Hex-Rays pseudocode for the function at ea (e.g. '0x401000')."""
+    return _call("decompile", ea=ea)
+
+@mcp.tool()
+def disassemble(ea: str, count: int = 40) -> list[dict]:
+    """Disassembly starting at ea, count instructions."""
+    return _call("disassemble", ea=ea, count=count)
+
+
+# ---- Cross-references ----
+
+@mcp.tool()
+def xrefs_to(ea: str) -> list[dict]:
+    """All cross-references pointing to ea."""
+    return _call("xrefs_to", ea=ea)
+
+@mcp.tool()
+def xrefs_from(ea: str) -> list[dict]:
+    """All cross-references originating from ea."""
+    return _call("xrefs_from", ea=ea)
+
+@mcp.tool()
+def get_callers(ea: str) -> list[dict]:
+    """Functions that call the function at ea (deduplicated)."""
+    return _call("get_callers", ea=ea)
+
+@mcp.tool()
+def get_callees(ea: str) -> list[dict]:
+    """Functions called by the function at ea (deduplicated)."""
+    return _call("get_callees", ea=ea)
+
+
+# ---- Search ----
+
+@mcp.tool()
+def search_strings(substring: str, limit: int = 200) -> list[dict]:
+    """Find strings containing substring (case-insensitive)."""
+    return _call("search_strings", substring=substring, limit=limit)
+
+@mcp.tool()
+def search_bytes(hex_pattern: str, limit: int = 50) -> list[dict]:
+    """Binary search using IDA pattern syntax, e.g. '48 8B ?? E8'."""
+    return _call("search_bytes", hex_pattern=hex_pattern, limit=limit)
+
+@mcp.tool()
+def search_immediate(value: str, limit: int = 100) -> list[dict]:
+    """Find every instruction with `value` as an immediate operand.
+    Great for hunting hardcoded keys/constants."""
+    return _call("search_immediate", value=value, limit=limit)
+
+
+# ---- Mutation ----
+
+@mcp.tool()
+def rename(ea: str, name: str) -> bool:
+    """Rename the symbol at ea."""
+    return _call("rename", ea=ea, name=name)
+
+@mcp.tool()
+def set_comment(ea: str, comment: str, repeatable: bool = False) -> bool:
+    """Set a comment at ea."""
+    return _call("set_comment", ea=ea, comment=comment, repeatable=repeatable)
+
+@mcp.tool()
+def set_function_prototype(ea: str, prototype: str) -> bool:
+    """Apply a C-style prototype to the function at ea.
+    Example: 'int __fastcall parse(char *buf, int len)'.
+    This is the single biggest quality boost for Hex-Rays output."""
+    return _call("set_function_prototype", ea=ea, prototype=prototype)
+
+@mcp.tool()
+def save_database() -> bool:
+    """Persist the IDB to disk. Call after a batch of renames/comments/types."""
+    return _call("save_database")
+
+
+# ---- Bytes / context ----
+
+@mcp.tool()
+def read_bytes(ea: str, size: int = 16) -> str:
+    """Read raw bytes (hex-encoded) at ea."""
+    return _call("read_bytes", ea=ea, size=size)
+
+@mcp.tool()
+def summarize_function(ea: str) -> dict:
+    """One-shot context bundle for a function: pseudocode + callers + callees +
+    strings referenced. Prefer this over calling decompile + xrefs separately —
+    one network round trip instead of five."""
+    return _call("summarize_function", ea=ea)
+
+
+if __name__ == "__main__":
+    # FastMCP 3.x: mount the Streamable HTTP ASGI app explicitly.
+    # ChatGPT Developer Mode requires Streamable HTTP, not the older SSE transport.
+    try:
+        app = mcp.http_app(path="/mcp")
+    except AttributeError:
+        # Fallback for slightly older 2.x → 3.x transitional builds
+        app = mcp.streamable_http_app()
+    uvicorn.run(app, host="0.0.0.0", port=8000)
